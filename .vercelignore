@@ -4,6 +4,8 @@
 **/.vercel
 Supporting Docs
 BuildingAssets
+*.ods
+*.xlsx
 web-3d/.vite
 web-3d/node_modules
 node_modules
