@@ -70,6 +70,7 @@
 .sp-lot-fill { stroke: #463f37; stroke-width: 1.6; transition: fill 0.12s ease; }
 .sp-lot-sf .sp-lot-fill { fill: #eee2c4; }
 .sp-lot-th .sp-lot-fill { fill: #d6e5cc; }
+.sp-lot-mh .sp-lot-fill { fill: #d6e2e8; }
 .sp-lot-existing .sp-lot-fill { fill: #e8ded4; }
 .sp-lot:hover .sp-lot-fill,
 .sp-lot:focus-visible .sp-lot-fill { fill: #fff6dc; }
@@ -80,6 +81,7 @@
 .sp-lot-sf .sp-footprint,
 .sp-lot-existing .sp-footprint { fill: #8b6846; }
 .sp-lot-th .sp-footprint { fill: #5c7052; }
+.sp-lot-mh .sp-footprint { fill: #4a687a; }
 .sp-unit-line { fill: none; stroke: #463f37; stroke-width: 0.8; stroke-dasharray: 3 3; }
 .sp-boundary { fill: none; stroke: #141414; stroke-width: 2.6; pointer-events: none; }
 
@@ -111,6 +113,7 @@
 }
 .sp-legend .sw.sf { background: #eee2c4; }
 .sp-legend .sw.th { background: #d6e5cc; }
+.sp-legend .sw.mh { background: #d6e2e8; }
 .sp-legend .sw.existing { background: #e8ded4; }
 .sp-legend .sw.drive { background: #c8c4bc; }
 .sp-legend .sw.retention { background: #7eb078; }

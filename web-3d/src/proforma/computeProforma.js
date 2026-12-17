@@ -74,6 +74,7 @@ function applyRentReservations(homeRows, phaseOrder, map) {
 }
 
 function verticalCostPerSqFt(lotType, map) {
+  if (lotType === 'mobile-home') return getValue(map, 'mh_installed_cost_per_sqft', 140);
   const sfRate = getValue(map, 'sf_construction_cost_per_sqft', 120);
   if (lotType === 'townhome') {
     return getValue(map, 'townhome_construction_cost_per_sqft', 110);
@@ -83,6 +84,8 @@ function verticalCostPerSqFt(lotType, map) {
 
 function computeVerticalCost(dwellingSqFt, lotType, map) {
   const base = verticalCostPerSqFt(lotType, map);
+  // The manufactured-home rate is an installed cost, so the site-built foundation and labor adders do not apply.
+  if (lotType === 'mobile-home') return dwellingSqFt * base;
   const foundation = getValue(map, 'foundation_pct', 0.1);
   const labor = getValue(map, 'labor_overhead_pct', 0.08);
   return dwellingSqFt * base * (1 + foundation) * (1 + labor);
@@ -96,14 +99,15 @@ function sortLotsForConstruction(lots, phaseOrder) {
   );
 }
 
-function computeWaterRights({ sfLots, townhomeLots, lots = [], phaseOrder = [] }, map) {
+function computeWaterRights({ sfLots, townhomeLots, mhLots = 0, lots = [], phaseOrder = [] }, map) {
   const afPerLot = getValue(map, 'water_rights_af_per_lot', 0.85);
   const costPerAcreFoot = getValue(map, 'water_rights_cost_per_acre_foot', 8000);
   const equityAcreFeet = Math.max(0, getValue(map, 'water_equity_acre_feet', 0));
 
   const sfAcreFeet = sfLots * afPerLot;
   const townhomeAcreFeet = townhomeLots * afPerLot;
-  const totalAcreFeet = sfAcreFeet + townhomeAcreFeet;
+  const mhAcreFeet = mhLots * afPerLot;
+  const totalAcreFeet = sfAcreFeet + townhomeAcreFeet + mhAcreFeet;
   const equityApplied = Math.min(equityAcreFeet, totalAcreFeet);
   const purchasedAcreFeet = Math.max(0, totalAcreFeet - equityApplied);
 
@@ -131,9 +135,11 @@ function computeWaterRights({ sfLots, townhomeLots, lots = [], phaseOrder = [] }
   return {
     sfLots,
     townhomeLots,
+    mhLots,
     afPerLot,
     sfAcreFeet,
     townhomeAcreFeet,
+    mhAcreFeet,
     totalAcreFeet,
     equityAcreFeet,
     equityApplied,
@@ -744,11 +750,20 @@ function computeFinancials(phaseResults, map, rentalHoldout, projectTotals) {
   const monthsToBuild = getValue(map, 'months_to_build_home', 3);
   const parallelHomes = getValue(map, 'parallel_homes_per_phase', 5);
   const discountRate = 0.1;
+  const acquisition = projectTotals.acquisitionCosts || {
+    land: 0,
+    engineering: 0,
+    studies: 0,
+    total: 0,
+  };
+  // Contributed land is non-cash capital: it counts as invested at month 0 but never enters the cash balance.
+  const landContributed = acquisition.landContributed || 0;
+  const acquisitionCash = acquisition.cashTotal ?? acquisition.total;
 
   let cash = initialEquity;
   let debt = 0;
   let month = 0;
-  let totalEquityInvested = initialEquity;
+  let totalEquityInvested = initialEquity + landContributed;
   let totalInterest = 0;
   let peakDebt = 0;
   let totalLoanDraws = 0;
@@ -773,7 +788,7 @@ function computeFinancials(phaseResults, map, rentalHoldout, projectTotals) {
   let homesBuilt = 0;
   let homesSold = 0;
 
-  const equityCashFlows = [-initialEquity];
+  const equityCashFlows = [-(initialEquity + landContributed)];
   const monthlyRows = [];
   const phaseTimeline = [];
 
@@ -901,21 +916,18 @@ function computeFinancials(phaseResults, map, rentalHoldout, projectTotals) {
     });
   };
 
-  // Project acquisition: land + engineering + studies (+ any commercial water rights share).
-  const acquisition = projectTotals.acquisitionCosts || {
-    land: 0,
-    engineering: 0,
-    studies: 0,
-    total: 0,
-  };
-  if (acquisition.total > 0) {
+  // Project acquisition: land + engineering + studies. Contributed land is not a cash spend.
+  if (acquisitionCash > 0) {
     runMonth({
       phase: null,
       stage: 'acquisition',
-      label: 'Project acquisition — land, engineering & studies',
-      spend: acquisition.total,
+      label:
+        landContributed > 0
+          ? 'Project acquisition — engineering & studies (land contributed)'
+          : 'Project acquisition — land, engineering & studies',
+      spend: acquisitionCash,
       spendBreakdown: {
-        land: acquisition.land,
+        land: acquisition.land - landContributed,
         engineering: acquisition.engineering,
         studies: acquisition.studies,
         waterRights: 0,
@@ -1101,7 +1113,8 @@ function computeFinancials(phaseResults, map, rentalHoldout, projectTotals) {
     profitMargin,
     netProfit,
     totalEquityInvested,
-    additionalEquityInjections: totalEquityInvested - initialEquity,
+    additionalEquityInjections: totalEquityInvested - initialEquity - landContributed,
+    landContributed,
     totalEquityDistributions,
     keepSaleProceeds,
     selfFundCashRequired,
@@ -1176,17 +1189,18 @@ function simulatePhaseWaterfall(phaseResults, map, acquisitionCosts = null) {
 
   const timeline = [];
   const acquisition = acquisitionCosts || { total: 0 };
+  const acquisitionCash = acquisition.cashTotal ?? acquisition.total;
 
   if (acquisition.total > 0) {
-    const financingNeed = Math.max(0, acquisition.total - cash);
+    const financingNeed = Math.max(0, acquisitionCash - cash);
     const draw = financingNeed * loanAdvance;
     debt += draw;
     cash += draw;
-    cash -= acquisition.total;
+    cash -= acquisitionCash;
     timeline.push({
       phase: null,
       stage: 'acquisition',
-      label: 'Project acquisition',
+      label: acquisition.landContributed > 0 ? 'Project acquisition (land contributed)' : 'Project acquisition',
       totalCost: acquisition.total,
       sellableCount: 0,
       reservedCount: 0,
@@ -1335,17 +1349,19 @@ export function computeProforma({
   }
   const sfLots = residentialLots.filter((lot) => lot.lotType === 'single-family');
   const townhomeLots = residentialLots.filter((lot) => lot.lotType === 'townhome');
-  const totalHomes = sfLots.length + townhomeLots.length + commercial.length;
+  const mhLots = residentialLots.filter((lot) => lot.lotType === 'mobile-home');
+  const totalHomes = sfLots.length + townhomeLots.length + mhLots.length + commercial.length;
 
   const sfSalePricePerSqFt = getValue(map, 'sf_sale_price_per_sqft', 210);
   const townhomeSalePricePerSqFt = getValue(map, 'townhome_sale_price_per_sqft', 205);
+  const mhSalePricePerSqFt = getValue(map, 'mh_sale_price_per_sqft', 200);
 
   const infrastructure = siteModel
     ? computeInfrastructureFromTakeoff(siteModel.takeoff, map, {
-        residentialLots: sfLots.length + townhomeLots.length,
+        residentialLots: sfLots.length + townhomeLots.length + mhLots.length,
       })
     : computeInfrastructureDetail(applyRoadTransfer(computeRoadAreaFromSegments(roadSegments), transfers), map, {
-        residentialLots: sfLots.length + townhomeLots.length,
+        residentialLots: sfLots.length + townhomeLots.length + mhLots.length,
       });
   const engineeringTotal = siteModel?.softCosts?.engineering ?? FIXED_ENGINEERING_TOTAL;
   const studiesTotal = siteModel?.softCosts?.studies ?? FIXED_STUDIES_TOTAL;
@@ -1354,13 +1370,14 @@ export function computeProforma({
     {
       sfLots: sfLots.length,
       townhomeLots: townhomeLots.length,
+      mhLots: mhLots.length,
       lots: enrichedLots,
       phaseOrder: orderedPhases,
     },
     map,
   );
 
-  const residentialHomeCount = sfLots.length + townhomeLots.length;
+  const residentialHomeCount = sfLots.length + townhomeLots.length + mhLots.length;
   const shared = {
     landPerHome: getValue(map, 'land_cost_total', 4000000) / Math.max(totalHomes, 1),
     engineeringPerHome: engineeringTotal / Math.max(totalHomes, 1),
@@ -1373,7 +1390,11 @@ export function computeProforma({
   let homeRows = enrichedLots.map((lot) => {
     const costs = computeHomeCost(lot, shared, map, waterRights.byLotNumber.get(lot.lotNumber));
     const salePricePerSqFt =
-      lot.lotType === 'townhome' ? townhomeSalePricePerSqFt : sfSalePricePerSqFt;
+      lot.lotType === 'townhome'
+        ? townhomeSalePricePerSqFt
+        : lot.lotType === 'mobile-home'
+          ? mhSalePricePerSqFt
+          : sfSalePricePerSqFt;
     const salePrice = costs.dwellingSqFt * salePricePerSqFt;
     return {
       lotNumber: lot.lotNumber,
@@ -1431,11 +1452,14 @@ export function computeProforma({
   const landTotal = getValue(map, 'land_cost_total', 4000000);
   // Water rights are residential-only and cash-flowed per phase (phaseUpfront),
   // so acquisition no longer carries a commercial water-rights line.
+  const landContributed = getValue(map, 'land_contributed', 0) > 0 ? landTotal : 0;
   const acquisitionCosts = {
     land: landTotal,
     engineering: engineeringTotal,
     studies: studiesTotal,
     total: landTotal + engineeringTotal + studiesTotal,
+    landContributed,
+    cashTotal: landTotal - landContributed + engineeringTotal + studiesTotal,
     softCostSource: siteModel?.softCosts?.source || null,
   };
 
@@ -1446,6 +1470,7 @@ export function computeProforma({
   const projectTotals = {
     singleFamilyHomes: sfLots.length,
     townhomeLots: townhomeLots.length,
+    mobileHomeLots: mhLots.length,
     commercialBlocks: commercial.length,
     forSaleHomes: forSaleHomes.length,
     reservedForRent: reservedHomes.length,

@@ -68,12 +68,15 @@ function SvgText({ at, children, size = 12, className = '', rotate = 0 }) {
 
 function lotKind(lot) {
   if (lot.existing) return 'existing';
-  return lot.type === 'TH' ? 'th' : 'sf';
+  if (lot.type === 'TH') return 'th';
+  if (lot.type === 'MH') return 'mh';
+  return 'sf';
 }
 
 function lotTitle(lot) {
   if (lot.existing) return `Lot ${lot.id} · Phase 1 single-family lot`;
   if (lot.type === 'TH') return `Lot ${lot.id} · ${lot.units}-unit townhome building`;
+  if (lot.type === 'MH') return `Lot ${lot.id} · Mobile-home space`;
   return `Lot ${lot.id} · Single-family`;
 }
 
@@ -229,10 +232,15 @@ function PlanSvg({ data, concept, selectedId, onSelect }) {
           ) : null}
         </>
       ) : (
-        <SvgText at={[paX - 25, paY - 15]} size={13} className="sp-green-label">
-          PARCEL A · RETENTION
-        </SvgText>
+      <SvgText at={[paX - 25, paY - 15]} size={13} className="sp-green-label">
+        PARCEL A · RETENTION
+      </SvgText>
       )}
+      {concept.park && concept.openSpace.os1[0] ? (
+        <SvgText at={centroid(concept.openSpace.os1[0])} size={12} className="sp-green-label">
+          COMMON AREA
+        </SvgText>
+      ) : null}
       <SvgText at={[15, 112]} size={11} className="sp-green-label" rotate={-90}>
         PARCEL C · CANAL BUFFER
       </SvgText>
@@ -407,10 +415,8 @@ export default function SouthPlanPage() {
             <strong>{s.units}</strong>
           </div>
           <div className="metric-card">
-            <span>Single-family / townhome</span>
-            <strong>
-              {s.sfUnits} / {s.thUnits}
-            </strong>
+            <span>{s.mhUnits ? 'Manufactured / single-family' : 'Single-family / townhome'}</span>
+            <strong>{s.mhUnits ? `${s.mhUnits} / ${s.sfUnits}` : `${s.sfUnits} / ${s.thUnits}`}</strong>
           </div>
           <div className="metric-card">
             <span>Density</span>
@@ -434,6 +440,7 @@ export default function SouthPlanPage() {
           <div className="sp-plan-card">
             <PlanSvg data={data} concept={concept} selectedId={selectedId} onSelect={selectLot} />
             <div className="sp-legend">
+              {concept.park ? <span><i className="sw mh" /> Mobile-home space</span> : null}
               <span><i className="sw sf" /> New single-family lot</span>
               <span><i className="sw th" /> Townhome building lot</span>
               <span><i className="sw existing" /> Phase 1 Lots 116–118</span>
@@ -488,7 +495,10 @@ export default function SouthPlanPage() {
           <div className="sp-two-col">
             <table className="proforma-table">
               <tbody>
-                <tr><td>Street A/B centerline (60&apos; ROW)</td><td>{fmt(q.newStreetCenterlineFt)} LF</td></tr>
+                <tr>
+                  <td>{concept.park ? "Park street (35' paved, no curb or sidewalk)" : "Street A/B centerline (60' ROW)"}</td>
+                  <td>{fmt(q.newStreetCenterlineFt)} LF</td>
+                </tr>
                 <tr><td>Harvest Lane south of Jasper</td><td>{fmt(q.harvestLaneCenterlineFt)} LF</td></tr>
                 <tr><td>Asphalt (41&apos; ST-02 section)</td><td>{fmt(q.asphaltSqFt)} SF</td></tr>
                 <tr><td>Curb &amp; gutter</td><td>{fmt(q.curbGutterLf)} LF</td></tr>

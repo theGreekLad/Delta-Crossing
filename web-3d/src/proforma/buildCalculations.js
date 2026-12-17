@@ -13,8 +13,13 @@ function calc(id, label, formula, result, resultFormat, steps, assumptionRefs = 
 
 export function buildCalculations(result, merged) {
   const { map, shared, waterRights, infrastructure, projectTotals, financials, rentalHoldout, waterfall, phaseResults, homeRows } = result;
-  const totalHomes = projectTotals.singleFamilyHomes + projectTotals.townhomeLots + projectTotals.commercialBlocks;
-  const residentialHomes = projectTotals.singleFamilyHomes + projectTotals.townhomeLots;
+  const totalHomes =
+    projectTotals.singleFamilyHomes +
+    projectTotals.townhomeLots +
+    (projectTotals.mobileHomeLots || 0) +
+    projectTotals.commercialBlocks;
+  const residentialHomes =
+    projectTotals.singleFamilyHomes + projectTotals.townhomeLots + (projectTotals.mobileHomeLots || 0);
   const foundation = map.foundation_pct ?? 0.07;
   const labor = map.labor_overhead_pct ?? 0.1;
   const sfBaseCost = map.sf_construction_cost_per_sqft ?? 120;
@@ -23,6 +28,7 @@ export function buildCalculations(result, merged) {
 
   function verticalRateForHome(home) {
     if (home?.costs?.verticalCostPerSqFt != null) return home.costs.verticalCostPerSqFt;
+    if (home?.lotType === 'mobile-home') return map.mh_installed_cost_per_sqft ?? 140;
     return home?.lotType === 'townhome' ? thBaseCost : sfBaseCost;
   }
 
@@ -38,14 +44,15 @@ export function buildCalculations(result, merged) {
       'pct',
       [
         step('Initial equity (month 0)', -(map.initial_equity ?? 0), 'currency'),
-        step('Additional equity injections', financials.totalEquityInvested - (map.initial_equity ?? 0), 'currency'),
+        step('Contributed land (month 0)', -(financials.landContributed ?? 0), 'currency'),
+        step('Additional equity injections', financials.additionalEquityInjections ?? 0, 'currency'),
         step('Total equity invested', financials.totalEquityInvested, 'currency'),
         step('Cash swept to equity', financials.totalEquityDistributions ?? 0, 'currency'),
         step('Residual exit equity', financials.exitEquity, 'currency'),
         step('Cash flow periods', financials.equityCashFlows?.length ?? 0, 'number'),
       ],
-      ['initial_equity', 'construction_loan_rate', 'construction_loan_advance_pct', 'homes_sold_per_month', 'months_to_build_home', 'parallel_homes_per_phase'],
-      'Cash above the vertical-cost reserve plus the next phase’s infrastructure and water is distributed only when it came from sales (after debt paydown that does not dip below that reserve). Starting equity and later capital calls stay in the project until spent or exit. The vertical float is (remaining unbuilt homes, capped at the parallel-homes setting) × average vertical cost per home.',
+      ['initial_equity', 'land_contributed', 'land_cost_total', 'construction_loan_rate', 'construction_loan_advance_pct', 'homes_sold_per_month', 'months_to_build_home', 'parallel_homes_per_phase'],
+      'Cash above the vertical-cost reserve plus the next phase’s infrastructure and water is distributed only when it came from sales (after debt paydown that does not dip below that reserve). Starting equity and later capital calls stay in the project until spent or exit. Contributed land counts as a month-0 investment at its land value but never adds cash. The vertical float is (remaining unbuilt homes, capped at the parallel-homes setting) × average vertical cost per home.',
     );
 
     calcs.equityMultiple = calc(
@@ -96,15 +103,16 @@ export function buildCalculations(result, merged) {
     calcs.totalEquityInvested = calc(
       'totalEquityInvested',
       'Total Equity Invested',
-      'Initial equity + all additional equity injections during construction',
+      'Initial equity + contributed land + all additional equity injections during construction',
       financials.totalEquityInvested,
       'currency',
       [
         step('Initial equity', map.initial_equity ?? 0, 'currency'),
-        step('Additional injections', financials.totalEquityInvested - (map.initial_equity ?? 0), 'currency'),
+        step('Contributed land', financials.landContributed ?? 0, 'currency'),
+        step('Additional injections', financials.additionalEquityInjections ?? 0, 'currency'),
         step('Total', financials.totalEquityInvested, 'currency'),
       ],
-      ['initial_equity', 'construction_loan_advance_pct'],
+      ['initial_equity', 'land_contributed', 'land_cost_total', 'construction_loan_advance_pct'],
     );
 
     calcs.selfFundCashRequired = calc(
@@ -324,6 +332,15 @@ export function buildCalculations(result, merged) {
     projectTotals.singleFamilyHomes,
     'number',
     [step('Single-family lots', projectTotals.singleFamilyHomes, 'number')],
+  );
+
+  calcs.mobileHomeLots = calc(
+    'mobileHomeLots',
+    'Manufactured homes',
+    `Count of mobile-home spaces ${countSource}`,
+    projectTotals.mobileHomeLots || 0,
+    'number',
+    [step('Mobile-home spaces', projectTotals.mobileHomeLots || 0, 'number')],
   );
 
   calcs.townhomeLots = calc(
@@ -991,7 +1008,12 @@ export function buildCalculations(result, merged) {
       const lotName = home.label ?? home.lotNumber;
       const lotVerticalRate = verticalRateForHome(home);
       const lotVerticalKey =
-        home.lotType === 'townhome' ? 'townhome_construction_cost_per_sqft' : 'sf_construction_cost_per_sqft';
+        home.lotType === 'mobile-home'
+          ? 'mh_installed_cost_per_sqft'
+          : home.lotType === 'townhome'
+            ? 'townhome_construction_cost_per_sqft'
+            : 'sf_construction_cost_per_sqft';
+      const installedHome = home.lotType === 'mobile-home';
       calcs[`${lotId}_total`] = calc(
         `${lotId}_total`,
         `Lot ${lotName} Total Cost`,
@@ -1020,7 +1042,9 @@ export function buildCalculations(result, merged) {
             'Vertical',
             home.costs.verticalHard,
             'currency',
-            `${home.dwellingSqFt.toLocaleString()} sqft × $${lotVerticalRate} × (1+${(foundation * 100).toFixed(0)}% foundation) × (1+${(labor * 100).toFixed(0)}% labor)`,
+            installedHome
+              ? `${home.dwellingSqFt.toLocaleString()} sqft × $${lotVerticalRate} installed (delivery and setup included)`
+              : `${home.dwellingSqFt.toLocaleString()} sqft × $${lotVerticalRate} × (1+${(foundation * 100).toFixed(0)}% foundation) × (1+${(labor * 100).toFixed(0)}% labor)`,
           ),
           step('Total', home.costs.total, 'currency'),
         ],
@@ -1030,7 +1054,9 @@ export function buildCalculations(result, merged) {
       calcs[`${lotId}_vertical`] = calc(
         `${lotId}_vertical`,
         `Lot ${lotName} Vertical Cost`,
-        'Dwelling sqft × type cost/sqft × (1 + foundation) × (1 + labor overhead)',
+        installedHome
+          ? 'Dwelling sqft × installed manufactured-home cost/sqft'
+          : 'Dwelling sqft × type cost/sqft × (1 + foundation) × (1 + labor overhead)',
         home.costs.verticalHard,
         'currency',
         [
@@ -1042,13 +1068,21 @@ export function buildCalculations(result, merged) {
               'From R-4 building envelope on lot polygon (fallback 2,200 SF / 1,525 TH if envelope unavailable)',
           ),
           step(
-            home.lotType === 'townhome' ? 'Townhome cost per sqft' : 'Single-family cost per sqft',
+            installedHome
+              ? 'Manufactured home, installed, per sqft'
+              : home.lotType === 'townhome'
+                ? 'Townhome cost per sqft'
+                : 'Single-family cost per sqft',
             lotVerticalRate,
             'currency',
           ),
-          step('Foundation', foundation, 'pct'),
-          step('Labor overhead', labor, 'pct'),
-          step('Effective multiplier', verticalMultiplier, 'number'),
+          ...(installedHome
+            ? []
+            : [
+                step('Foundation', foundation, 'pct'),
+                step('Labor overhead', labor, 'pct'),
+                step('Effective multiplier', verticalMultiplier, 'number'),
+              ]),
           step('Vertical cost', home.costs.verticalHard, 'currency'),
         ],
         [lotVerticalKey, 'foundation_pct', 'labor_overhead_pct'],
@@ -1069,7 +1103,11 @@ export function buildCalculations(result, merged) {
             step('Margin', home.grossMargin, 'currency'),
           ],
           [
-            home.lotType === 'townhome' ? 'townhome_sale_price_per_sqft' : 'sf_sale_price_per_sqft',
+            installedHome
+              ? 'mh_sale_price_per_sqft'
+              : home.lotType === 'townhome'
+                ? 'townhome_sale_price_per_sqft'
+                : 'sf_sale_price_per_sqft',
             ...costSideAssumptionRefs,
           ],
         );

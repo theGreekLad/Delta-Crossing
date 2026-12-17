@@ -316,6 +316,7 @@ const REQUIRED_ASSUMPTION_IDS = [
   'foundation_pct',
   'electric_transformer_each',
   'street_light_each',
+  'land_contributed',
 ];
 
 export function assertFreshDefaults(defaultsJson) {
@@ -330,7 +331,7 @@ export function assertFreshDefaults(defaultsJson) {
 }
 
 export async function loadMainProformaDefaults() {
-  const res = await fetch(`${platUrl('data/proforma-defaults.json')}?v=12`);
+  const res = await fetch(`${platUrl('data/proforma-defaults.json')}?v=13`);
   const defaultsJson = await readJsonResponse(res, 'Proforma defaults');
   assertFreshDefaults(defaultsJson);
   return defaultsJson;
@@ -713,9 +714,11 @@ function FinancialsView({ financials, onShowCalc, onApplySelfFund }) {
 
 const COMPARE_ROWS = [
   {
-    label: 'Homes (single-family / townhome)',
-    value: (r) => r.projectTotals.singleFamilyHomes + r.projectTotals.townhomeLots,
-    format: (v, r) => `${v} (${r.projectTotals.singleFamilyHomes} / ${r.projectTotals.townhomeLots})`,
+    label: 'Homes (single-family / townhome / mobile home)',
+    value: (r) =>
+      r.projectTotals.singleFamilyHomes + r.projectTotals.townhomeLots + (r.projectTotals.mobileHomeLots || 0),
+    format: (v, r) =>
+      `${v} (${r.projectTotals.singleFamilyHomes} / ${r.projectTotals.townhomeLots} / ${r.projectTotals.mobileHomeLots || 0})`,
   },
   { label: 'Avg dwelling size', value: (r) => r.projectTotals.avgDwellingSqFt, format: (v) => `${formatNumber(v)} sqft` },
   { label: 'Total sale revenue', value: (r) => r.projectTotals.totalSaleRevenue, format: (v) => formatCurrency(v), better: 'high' },
@@ -804,6 +807,7 @@ function CompareView({ comparison, activeId, onSelect }) {
 
 const MAIN_ASSUMPTION_IDS = [
   'land_cost_total',
+  'land_contributed',
   'water_equity_acre_feet',
   'infrastructure_safety_factor',
   'sf_construction_cost_per_sqft',
@@ -1067,7 +1071,7 @@ export default function ProformaPage({ site = MAIN_PROFORMA_SITE }) {
         return `None applied. All ${formatNumber(wr.totalAcreFeet, 2)} AF purchased ≈ ${formatCurrency(wr.total)}.`;
       }
       if ((wr.purchasedAcreFeet ?? 0) <= 0) {
-        return `Covers all ${wr.sfLots + wr.townhomeLots} homes. No city purchase.`;
+        return `Covers all ${wr.sfLots + wr.townhomeLots + (wr.mhLots || 0)} homes. No city purchase.`;
       }
       const partial = wr.homesPartial ? ` + ${wr.homesPartial} partial` : '';
       return `Covers ${wr.homesFullyCovered} homes${partial} in build order. Remaining ${formatNumber(wr.purchasedAcreFeet, 2)} AF purchased ≈ ${formatCurrency(wr.total)}.`;
@@ -1088,7 +1092,9 @@ export default function ProformaPage({ site = MAIN_PROFORMA_SITE }) {
     ? result.phaseResults.find((entry) => entry.phase === activePhase)
     : null;
   const residentialHomeCount =
-    result.projectTotals.singleFamilyHomes + result.projectTotals.townhomeLots;
+    result.projectTotals.singleFamilyHomes +
+    result.projectTotals.townhomeLots +
+    (result.projectTotals.mobileHomeLots || 0);
   const hasCustomAssumptions = merged.assumptions.some((entry) => entry.value !== entry.default);
 
   return (
@@ -1294,6 +1300,12 @@ export default function ProformaPage({ site = MAIN_PROFORMA_SITE }) {
                   <span>Townhomes</span>
                   <strong>{result.projectTotals.townhomeLots}</strong>
                 </CalcMetricCard>
+                {(result.projectTotals.mobileHomeLots || 0) > 0 && (
+                  <CalcMetricCard calcId="mobileHomeLots" onShow={showCalc}>
+                    <span>Manufactured homes</span>
+                    <strong>{result.projectTotals.mobileHomeLots}</strong>
+                  </CalcMetricCard>
+                )}
                 <CalcMetricCard calcId="forSaleHomes" onShow={showCalc}>
                   <span>For sale</span>
                   <strong>{result.projectTotals.forSaleHomes}</strong>

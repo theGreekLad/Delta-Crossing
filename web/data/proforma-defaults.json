@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "model": "for-sale",
   "transfers": {
     "lotNumbers": [17, 18, 19],
@@ -80,6 +80,22 @@
         "url": "Supporting Docs/Delta/12_11_23 Proforma Delta.xlsx",
         "retrieved": "2026-07-07",
         "notes": "Source proforma listed land at $1.835M; $4.0M used here as an intentional acquisition-budget override."
+      },
+      "overridable": true
+    },
+    {
+      "id": "land_contributed",
+      "label": "Land contributed to partnership",
+      "value": 0,
+      "default": 0,
+      "unit": "flag",
+      "category": "development",
+      "description": "Off: land is bought with cash at month 1. On: the landowner contributes the land, so no cash is spent on it, but its value (Land acquisition total) still counts as equity invested on day one and stays in home costs and total development cost. Starting cash is then held for sitework and construction.",
+      "source": {
+        "name": "Contributed-land partnership policy",
+        "url": "web-3d/src/proforma/computeProforma.js",
+        "retrieved": "2026-12-17",
+        "notes": "Returns are shown for the whole partnership (land plus cash partners), not split by partner."
       },
       "overridable": true
     },

@@ -104,6 +104,20 @@ TH_UNIT = {'id': 'th-31', 'name': 'Two-story townhome unit', 'width': 31, 'depth
            'stories': 2, 'heightFt': 28, 'livableSqFt': 1900}
 DRIVEWAY_W = STALLS_PER_UNIT * STALL_W  # 27'
 
+# Mobile-home park (DCC 18.48, as amended by Ord. 26-325). Single-section home, 16' x 50' = 800 SF.
+MH_STREET_W = 35.0          # 18.48.030.R.3 paved width; curb, gutter and sidewalk are not required
+MH_STREET_HALF = MH_STREET_W / 2
+MH_BUFFER = 8.0             # landscaped strip around the park, unoccupied by homes
+MH_MIN_WIDTH = 40.0
+MH_FRONT, MH_SIDE, MH_REAR = 10.0, 10.0, 10.0
+MH_BOUNDARY_LONG = 20.0     # longer side of a home to the park boundary
+MH_SEPARATION = 20.0        # any two homes
+MH_OPEN_MIN, MH_OPEN_DIM = 300.0, 15.0
+MH_HOME_W, MH_HOME_D = 16.0, 50.0
+MH_STALL_W, MH_STALL_D = 18.0, 20.0
+MH_DENSITY, MH_COMMON = 6.0, 0.10
+MH_END_WIDTH = MH_BOUNDARY_LONG + MH_HOME_W + MH_SIDE  # 46': long side faces Harvest Lane
+
 CONCEPTS = (
     {'id': 'A', 'name': 'Single-Family', 'north': 'SF', 'south': 'SF', 'retention': 'parcel-a',
      'summary': 'Detached homes on both new tiers.'},
@@ -117,6 +131,8 @@ CONCEPTS = (
      'summary': 'Concept B with the retention basin moved to a later phase; Street A runs through Parcel A to a stub.'},
     {'id': 'F', 'name': 'Townhome + Parcel A', 'north': 'TH', 'south': 'TH', 'retention': 'deferred',
      'summary': 'Concept C with the retention basin moved to a later phase; Street A runs through Parcel A to a stub.'},
+    {'id': 'G', 'name': 'Mobile Home Park', 'park': True, 'retention': 'parcel-a',
+     'summary': 'M-H park (DCC 18.48, Ord. 26-325) instead of R-4: 40\' spaces, 6 homes per acre, 35\' streets with no curb or sidewalk. Parcel A stays the basin and makes the park large enough.'},
 )
 
 RULES = (
@@ -300,6 +316,7 @@ class Base:
 class Network:
     """Street A turns north into Street B at Emerald Way; Parcel A stays the retention basin."""
     through = False
+    park = False
 
     def __init__(self, base: Base, target_y: float):
         self.base = base
@@ -365,6 +382,7 @@ class ThroughNetwork:
     intersection inside Parcel A would sit closer than 500' to Emerald Way (TMP 2025 §7.5.1).
     """
     through = True
+    park = False
 
     def __init__(self, base: Base, target_y: float):
         self.base = base
@@ -725,7 +743,205 @@ def number_lots(north, south):
     return lots
 
 
+class ParkNetwork:
+    """M-H park street: 35' paved, from Harvest Lane to a tee at Emerald Way and north to Jasper.
+
+    The street has two outlets, so it is not a dead end (18.48.030.R.4). It stops at Emerald Way;
+    extending it into Parcel A would dead-end, and a second Jasper intersection there would be
+    closer than 500' to Emerald Way.
+    """
+    through = False
+    park = True
+
+    def __init__(self, base: Base):
+        self.base = base
+        self.park_land = base.with_parcel_a
+        self.land = self.park_land
+        target = (MH_BUFFER + (JASPER_S_ROW_Y - MH_BUFFER)) / 2
+        approach, harvest_skew = base.street_a_start(target)
+        self.harvest_skew_deg = harvest_skew
+        self.y = approach[-1][1]
+        self.straight_x = approach[-1][0]
+        self.cl_a = LineString(approach + [(EMERALD_CL_X, self.y)])
+        self.cl_b = LineString([(EMERALD_CL_X, self.y), (EMERALD_CL_X, JASPER_CL_Y)])
+        self.centerlines = [self.cl_a, self.cl_b]
+        self.surface_lines = [self.cl_a, self.cl_b]
+        self.turnaround = Polygon()
+        self.row_a = self.cl_a.buffer(MH_STREET_HALF, cap_style=2, join_style=1)
+        self.row_b = self.cl_b.buffer(MH_STREET_HALF, cap_style=2)
+        self.row = unary_union([self.row_a, self.row_b])
+        self.side_rows = unary_union([base.harvest_row, self.row_b])
+        self.street_a_len = self.cl_a.length
+        self.street_b_len = self.cl_b.length
+        self.block_len = EMERALD_CL_X - approach[0][0]
+        self.street_b_label_y = (self.y + MH_STREET_HALF + JASPER_S_ROW_Y) / 2
+        self.remnants = []
+        self.visitor_pads = []
+        self.open_space = Polygon()
+        self.buffer_band = Polygon()
+        inner = self.park_land.buffer(-MH_BUFFER)
+        if not inner.is_empty:
+            self.buffer_band = self.park_land.difference(inner)
+
+    @property
+    def tier_depths(self):
+        north = (JASPER_S_ROW_Y - MH_BUFFER) - (self.y + MH_STREET_HALF)
+        south = (self.y - MH_STREET_HALF) - MH_BUFFER
+        return north, south
+
+    @property
+    def new_street_len(self):
+        inside = self.cl_a.intersection(self.park_land.buffer(0.01)).length
+        return inside + (JASPER_CL_Y - self.y)
+
+
+def common_east_of(net, cut):
+    """Park common area east of cut: inside the future phase, outside the 8' strip and the street."""
+    band = net.base.future_phase.intersection(box(cut, MH_BUFFER, 5000, JASPER_S_ROW_Y - MH_BUFFER))
+    return band.difference(net.row)
+
+
+def analyze_mh_space(lot, tier, front_rows, boundary_rows):
+    """Check one mobile-home space and place a single-section home with its 18' x 20' pad."""
+    angle = TIER_ANGLES[tier]
+    frontage = lot.boundary.intersection(front_rows.buffer(0.05)).length
+    on_boundary = lot.boundary.intersection(boundary_rows.buffer(0.4)).length > 5
+    lot_f = to_frame(lot, angle)
+    minx, miny, maxx, maxy = lot_f.bounds
+    depth = maxy - miny
+    home_d = min(MH_HOME_D, depth - MH_STALL_D - MH_OPEN_DIM)
+    side = None
+    if on_boundary:
+        contact = to_frame(lot.boundary.intersection(boundary_rows.buffer(0.4)), angle)
+        side = 'left' if contact.centroid.x < lot_f.centroid.x else 'right'
+    inset = MH_BOUNDARY_LONG if side else MH_SIDE
+    other = MH_SIDE
+    room = (maxx - minx) - inset - other
+    checks = {
+        'width': (maxx - minx) >= MH_MIN_WIDTH - 0.5 and frontage >= MH_MIN_WIDTH - 1,
+        'fits': home_d >= 40 and room >= MH_HOME_W - 0.5,
+    }
+    result = {
+        'type': 'MH', 'units': 1, 'areaSqFt': round(lot.area), 'minAreaSqFt': 0,
+        'frontageFt': round(frontage, 1), 'widthAtSetbackFt': round(maxx - minx, 1),
+        'minFrontageFt': MH_MIN_WIDTH, 'corner': on_boundary, 'rearOnCollector': tier == 'north',
+        'polygon': lot, 'frameAngle': angle, 'design': 'mh-16x50', 'unitLots': [], 'walks': [],
+    }
+    if not all(checks.values()):
+        checks.update(setbacks=False, openSpace=False, parking=False, separation=True)
+        result.update(checks=checks, ok=False, envelope=Polygon(), footprints=[], driveways=[], livableSqFt=0)
+        return result
+    if side == 'left':
+        home_x = minx + inset
+    elif side == 'right':
+        home_x = maxx - inset - MH_HOME_W
+    else:
+        home_x = (minx + maxx - MH_HOME_W) / 2
+    home_y = miny + MH_STALL_D
+    home = box(home_x, home_y, home_x + MH_HOME_W, home_y + home_d)
+    pad_x = min(max(home_x + (MH_HOME_W - MH_STALL_W) / 2, minx), maxx - MH_STALL_W)
+    pad = box(pad_x, miny, pad_x + MH_STALL_W, miny + MH_STALL_D).intersection(lot_f)
+    rear = lot_f.intersection(box(minx - 1, home_y + home_d, maxx + 1, maxy + 1))
+    rear_depth = maxy - (home_y + home_d)
+    side_inset = MH_BOUNDARY_LONG if side else MH_SIDE
+    env = lot_f.intersection(box(minx + (side_inset if side == 'left' else MH_SIDE),
+                                 miny + MH_FRONT,
+                                 maxx - (side_inset if side == 'right' else MH_SIDE),
+                                 maxy - MH_REAR))
+    checks['setbacks'] = home.within(env.buffer(0.05))
+    checks['parking'] = (not pad.is_empty) and pad.area >= MH_STALL_W * MH_STALL_D - 2 and abs(pad.bounds[1] - miny) < 0.5
+    checks['openSpace'] = rear.area >= max(MH_OPEN_MIN, 0.10 * lot.area) - 0.5 and rear_depth >= MH_OPEN_DIM - 0.5
+    checks['separation'] = True
+    result.update(
+        checks=checks, envelope=from_frame(env, angle),
+        footprints=[from_frame(home, angle)], driveways=[from_frame(largest(pad), angle)] if not pad.is_empty else [],
+        livableSqFt=round(MH_HOME_W * home_d),
+    )
+    result['ok'] = all(checks.values())
+    return result
+
+
+def pack_mh_tier(poly, count, tier, front_rows, boundary_rows):
+    """`count` equal spaces across the tier. The Harvest Lane end space is wider (20' boundary setback)."""
+    minx, miny, maxx, maxy = poly.bounds
+    touches = poly.boundary.intersection(boundary_rows.buffer(0.4)).length > 5
+    first = MH_END_WIDTH if touches else MH_MIN_WIDTH
+    if count < 1 or (maxx - minx) < first + MH_MIN_WIDTH * (count - 1) - 0.5:
+        return []
+    extra = (maxx - minx) - (first + MH_MIN_WIDTH * (count - 1))
+    widths = [first + extra / count] + [MH_MIN_WIDTH + extra / count] * (count - 1)
+    lots, x = [], minx
+    for width in widths:
+        piece = largest(poly.intersection(box(x, miny - 1, x + width, maxy + 1)))
+        lots.append(analyze_mh_space(piece, tier, front_rows, boundary_rows))
+        x += width
+    return lots
+
+
+def build_park_concept(base, cfg):
+    """As many mobile-home spaces as the 6-per-acre cap and the common-area rule allow."""
+    net = ParkNetwork(base)
+    need = MH_COMMON * net.park_land.area
+    cap = int(math.floor(net.park_land.area / 43560 * MH_DENSITY + 1e-6))
+    lo, hi = net.straight_x + 60, FP_EAST_X
+    cut = lo
+    for _ in range(24):
+        mid = (lo + hi) / 2
+        if common_east_of(net, mid).area >= need:
+            cut, lo = mid, mid
+        else:
+            hi = mid
+    net.open_space = common_east_of(net, cut)
+    net.common_cut = cut
+    # Spaces start where the street is straight. The curved approach off Harvest Lane is too
+    # short to give a space 40' of frontage, so that wedge stays in the perimeter landscaping.
+    west = base.future_phase.intersection(
+        box(net.straight_x, MH_BUFFER, cut, JASPER_S_ROW_Y - MH_BUFFER)).difference(net.row)
+    parts = polys(west)
+    north_poly = max((p for p in parts if p.centroid.y > net.y), key=lambda p: p.area)
+    south_poly = max((p for p in parts if p.centroid.y < net.y), key=lambda p: p.area)
+
+    def capacity(poly):
+        length = poly.bounds[2] - poly.bounds[0]
+        if length < MH_END_WIDTH:
+            return 0
+        return 1 + int((length - MH_END_WIDTH) // MH_MIN_WIDTH)
+
+    north_n, south_n = capacity(north_poly), capacity(south_poly)
+    while north_n + south_n > cap:
+        if north_n >= south_n and north_n:
+            north_n -= 1
+        elif south_n:
+            south_n -= 1
+    north = pack_mh_tier(north_poly, north_n, 'north', net.row_a, base.harvest_row)
+    south = pack_mh_tier(south_poly, south_n, 'south', net.row_a, base.harvest_row)
+    lots = number_lots(north, south)
+    # Homes stay 20' apart: 10' side yards, or 20' where a long side faces Harvest Lane.
+    for a, b in zip(lots, lots[1:]):
+        if a['tier'] != b['tier'] or not a['footprints'] or not b['footprints']:
+            continue
+        gap = a['footprints'][0].distance(b['footprints'][0])
+        ok = gap >= MH_SEPARATION - 0.5
+        a['checks']['separation'] = a['checks'].get('separation', True) and ok
+        b['checks']['separation'] = b['checks'].get('separation', True) and ok
+        a['ok'] = all(a['checks'].values())
+        b['ok'] = all(b['checks'].values())
+    n = sum(l['units'] for l in lots)
+    pads, x = [], cut + 5
+    for _ in range(math.ceil(n / 4)):
+        pad = box(x, net.y + MH_STREET_HALF + 1, x + MH_STALL_W, net.y + MH_STREET_HALF + 1 + MH_STALL_D)
+        if pad.intersection(net.open_space).area < pad.area - 1:
+            pad = box(x, net.y - MH_STREET_HALF - 1 - MH_STALL_D, x + MH_STALL_W, net.y - MH_STREET_HALF - 1)
+        pads.append(pad)
+        x += MH_STALL_W + 2
+    net.visitor_pads = pads
+    net.density_cap = cap
+    return net, lots
+
+
 def build_concept(base, cfg):
+    if cfg.get('park'):
+        return build_park_concept(base, cfg)
     if cfg['retention'] == 'deferred':
         return build_through_concept(base, cfg)
     best = None
@@ -782,6 +998,8 @@ def build_through_concept(base, cfg):
 
 
 def street_surfaces(base, net):
+    if net.park:
+        return park_surfaces(base, net)
     cls = net.surface_lines + [base.harvest_cl, base.jasper_cl]
     asphalt = unary_union([c.buffer(PAVEMENT_HALF, cap_style=2) for c in cls])
     asphalt = asphalt.buffer(CURB_RETURN_R).buffer(-CURB_RETURN_R)
@@ -793,6 +1011,26 @@ def street_surfaces(base, net):
     row = unary_union([net.row, base.harvest_row, base.jasper_row])
     if net.through:
         row = row.difference(commercial_side())
+    return {
+        'row': row,
+        'asphalt': asphalt.intersection(row.buffer(0.1)),
+        'curb': curb.difference(asphalt).intersection(row.buffer(0.1)),
+        'sidewalk': walk_outer.difference(curb).difference(asphalt).intersection(row.buffer(0.1)),
+    }
+
+
+def park_surfaces(base, net):
+    """35' paved park streets with no curb or sidewalk; Harvest Lane and Jasper keep the city section."""
+    park_asphalt = unary_union([c.buffer(MH_STREET_HALF, cap_style=2) for c in net.surface_lines])
+    city = [base.harvest_cl, base.jasper_cl]
+    city_asphalt = unary_union([c.buffer(PAVEMENT_HALF, cap_style=2) for c in city])
+    city_asphalt = city_asphalt.buffer(CURB_RETURN_R).buffer(-CURB_RETURN_R)
+    curb = unary_union([c.buffer(PAVEMENT_HALF + CURB_GUTTER, cap_style=2) for c in city])
+    curb = curb.buffer(CURB_RETURN_R + CURB_GUTTER).buffer(-(CURB_RETURN_R + CURB_GUTTER))
+    walk_outer = unary_union([c.buffer(PAVEMENT_HALF + CURB_GUTTER + SIDEWALK, cap_style=2) for c in city])
+    walk_outer = walk_outer.buffer(CURB_RETURN_R + 7.5).buffer(-(CURB_RETURN_R + 7.5))
+    row = unary_union([net.row, base.harvest_row, base.jasper_row])
+    asphalt = unary_union([park_asphalt, city_asphalt])
     return {
         'row': row,
         'asphalt': asphalt.intersection(row.buffer(0.1)),
@@ -840,6 +1078,11 @@ def quantities(base, net, lots, surfaces):
             'ditchPipeLf is only needed if the double line shown in Parcel C on the preliminary plat is a live ditch.',
         ],
     }
+    if net.park:
+        q['notes'] += [
+            "Park streets are 35' of pavement with no curb, gutter or sidewalk (DCC 18.48.030.R and Ord. 26-325). "
+            'Harvest Lane keeps the Phase 1 street section.',
+        ]
     if net.through:
         q['stubLengthFt'] = round(net.stub_len, 1)
         q['temporaryTurnaroundSqFt'] = round(net.turnaround.area)
@@ -857,7 +1100,8 @@ def stormwater(base, net, lots, surfaces):
     if net.through:
         area = area.union(base.parcel_a).difference(commercial_side())
     roofs = unary_union([f for l in lots for f in l['footprints']])
-    paved_lots = unary_union([d for l in lots for d in l['driveways'] + l['walks']])
+    pads = [p for p in getattr(net, 'visitor_pads', []) if not p.is_empty]
+    paved_lots = unary_union([d for l in lots for d in l['driveways'] + l['walks']] + pads)
     street_hard = unary_union([surfaces['asphalt'], surfaces['curb'], surfaces['sidewalk']]).intersection(area)
     impervious = unary_union([roofs, paved_lots, street_hard]).intersection(area)
     pervious = area.area - impervious.area
@@ -874,6 +1118,16 @@ def stormwater(base, net, lots, surfaces):
         'requiredVolumeCf': round(volume),
         'requiredVolumeAcFt': round(volume / 43560, 3),
     }
+    if net.park:
+        basin_floor = 0.7 * PARCEL_A_PLAT_SQFT
+        out.update(
+            basinFloorSqFt=round(basin_floor),
+            addedDepthIn=round(12 * volume / basin_floor, 1),
+            note='The mobile-home park keeps Parcel A as the retention basin, which is also what gets the park over '
+                 'the 4-acre minimum. This is the south parcel\'s extra storage, spread over 70% of Parcel A. '
+                 'The park common area is not counted as basin.',
+        )
+        return out
     if net.through:
         out.update(
             basinLocation='Later phase, location TBD',
@@ -896,7 +1150,63 @@ def stormwater(base, net, lots, surfaces):
     return out
 
 
+def park_compliance(base, net, lots, existing, storm):
+    """Code check for Concept G against the mobile-home park rules, not R-4."""
+    homes = [l for l in lots if l['type'] == 'MH']
+    acres = net.park_land.area / 43560
+    common = net.open_space.area
+    need = MH_COMMON * net.park_land.area
+    visitors = math.ceil(len(homes) / 4) if homes else 0
+    pads_ok = len(net.visitor_pads) >= visitors and all(
+        p.intersection(net.open_space).area >= p.area - 1 for p in net.visitor_pads)
+    out = []
+
+    def add(key, label, cite, requirement, ok, detail, level=None):
+        out.append({'id': key, 'label': label, 'citation': cite, 'requirement': requirement,
+                    'status': level or ('pass' if ok else 'fail'), 'detail': detail})
+
+    add('zone', 'Zoning', 'Ord. 23-300; DCC 18.28 / 18.48',
+        'This land is zoned R-4 today. A park requires the Mobile Home (M-H) zone',
+        False, 'Drawn to the M-H park rules; the parcel would have to be zoned M-H', 'check')
+    add('park_size', 'Park size', 'DCC 18.48.020.A', 'Mobile-home park of 4 to 20 acres',
+        4 <= acres <= 20, '%.2f acres (future phase + Parcel A)' % acres)
+    add('density', 'Density', 'DCC 18.48.020.B', 'No more than 6 homes per acre',
+        len(homes) <= net.density_cap, '%d homes on %.2f acres (cap %d)' % (len(homes), acres, net.density_cap))
+    add('width', 'Space width', 'DCC 18.48.020', "40' minimum space width",
+        all(l['checks'].get('width') for l in homes),
+        "Narrowest space %.1f'" % min(l['widthAtSetbackFt'] for l in homes))
+    add('setbacks', 'Setbacks and separation', 'DCC 18.48.020; 18.48.030.N',
+        "10' front, side and rear; homes 20' apart; 20' where a long side faces the park boundary",
+        all(l['checks'].get('setbacks') and l['checks'].get('separation') and l['checks'].get('fits') for l in homes),
+        'Every 16\' home is inside its space')
+    add('parking', 'Parking', 'DCC 18.48.030.S', "One 18' x 20' pad per space, paved to the street, plus 1 visitor space per 4 homes",
+        all(l['checks'].get('parking') for l in homes) and pads_ok,
+        '%d pads on the spaces and %d visitor spaces in the common area' % (len(homes), len(net.visitor_pads)))
+    add('open', 'Open space', 'DCC 18.48.030.E, H',
+        "10% of the park as common area; each space 10% livable open space, at least 300 SF and 15' deep",
+        common >= need - 1 and all(l['checks'].get('openSpace') for l in homes),
+        'Common area %s SF (%.0f%% of the park)' % (f'{round(common):,}', 100 * common / net.park_land.area))
+    add('street', 'Park streets', 'DCC 18.48.030.R; Ord. 26-325',
+        "35' paved, no dead ends, no curb, gutter or sidewalk; at most two entrances on a street",
+        True, "Harvest Lane to Emerald Way to Jasper Drive, %.0f LF" % net.new_street_len)
+    add('buffer', 'Perimeter buffer', 'DCC 18.48.030.E.2, N',
+        "8' landscaped strip around the park, kept clear of homes",
+        True, "8' landscaped strip around the park; the homes sit outside it")
+    add('storm', 'Storm drainage', 'DCC 16.28.030.I; 18.48.030.B',
+        'Hold the 24-hour, 10-year storm on site',
+        True, '%s CF (%.2f ac-ft) in Parcel A, about %.1f in. of added depth' % (
+            f"{storm['requiredVolumeCf']:,}", storm['requiredVolumeAcFt'], storm['addedDepthIn']), 'check')
+    add('collector', 'Jasper Drive', 'DCC 16.24.090; 18.48.030.R.1',
+        'Park access to a collector; no driveways on Jasper',
+        True, 'One entrance, lined up with Emerald Way. North spaces back onto Jasper')
+    add('existing', 'Lots 116-118', 'Phase 1 plat', 'Already platted single-family lots, outside the park',
+        True, 'Kept as three single-family lots on Harvest Lane')
+    return out
+
+
 def compliance(base, net, lots, existing, storm):
+    if net.park:
+        return park_compliance(base, net, lots, existing, storm)
     new = lots
     th = [l for l in new if l['type'] == 'TH']
     th_units = [u for l in th for u in l['unitLots']]
@@ -963,8 +1273,8 @@ FONT_DIR = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
 COLORS = {
     'bg': (247, 245, 239), 'context': (233, 230, 222), 'context_line': (186, 182, 172),
     'row': (226, 223, 214), 'asphalt': (92, 96, 103), 'curb': (190, 186, 178), 'sidewalk': (214, 210, 201),
-    'sf': (238, 226, 196), 'th': (214, 229, 204), 'existing': (232, 222, 212),
-    'sf_bldg': (139, 104, 70), 'th_bldg': (92, 112, 82), 'drive': (200, 196, 188),
+    'sf': (238, 226, 196), 'th': (214, 229, 204), 'mh': (214, 226, 232), 'existing': (232, 222, 212),
+    'sf_bldg': (139, 104, 70), 'th_bldg': (92, 112, 82), 'mh_bldg': (74, 104, 122), 'drive': (200, 196, 188),
     'open': (166, 201, 140), 'retention': (126, 176, 120), 'canal': (184, 214, 170),
     'ink': (43, 43, 43), 'muted': (110, 108, 102), 'lot_line': (70, 64, 56), 'envelope': (160, 70, 50),
     'pass': (46, 140, 70), 'fail': (196, 52, 40), 'check': (214, 150, 30), 'na': (150, 150, 150),
@@ -1182,23 +1492,32 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
                     sh.line([pt(*c) for c in s.coords], (104, 156, 98), 0.8)
         sh.poly(P(net.open_space), fill=COLORS['open'], stroke=COLORS['accent'], width=1.2)
     sh.poly(P(base.parcel_c), fill=COLORS['canal'], stroke=COLORS['accent'], width=1.2)
+    if net.park and not net.buffer_band.is_empty:
+        sh.poly(P(net.buffer_band.intersection(view)), stroke=COLORS['accent'], width=1.0, dash=(4, 4))
+        for pad in net.visitor_pads:
+            sh.poly(P(pad), fill=COLORS['drive'], stroke=COLORS['lot_line'], width=0.6)
     if not net.through:
         pa = base.parcel_a.centroid
         sh.text(*pt(pa.x - 25, pa.y - 20), 'PARCEL A\nOPEN SPACE / RETENTION\n(Phase 1 basin, keep)\n%s SF per plat' % f"{PARCEL_A_PLAT_SQFT:,}",
                 size=13, bold=True, color=(30, 70, 40))
         osc = net.open_space.representative_point()
-        sh.text(*pt(osc.x, osc.y), 'OS-1\nopen space /\nstorm\n%s SF' % f"{round(net.open_space.area):,}", size=11, color=(30, 70, 40), bold=True)
+        if net.park:
+            sh.text(*pt(osc.x, osc.y), 'COMMON AREA\n%s SF\n(10%% of the park)' % f"{round(net.open_space.area):,}",
+                    size=12, color=(30, 70, 40), bold=True)
+        else:
+            sh.text(*pt(osc.x, osc.y), 'OS-1\nopen space /\nstorm\n%s SF' % f"{round(net.open_space.area):,}", size=11, color=(30, 70, 40), bold=True)
     sh.text(*pt(15, 112), 'PARCEL C  canal buffer  %s SF' % f"{round(base.parcel_c.area):,}", size=11, color=(30, 70, 40), bold=True, rotate=-90)
 
     # Lots
     for lot in existing + lots:
-        fill = COLORS['existing'] if lot.get('existing') else (COLORS['th'] if lot['type'] == 'TH' else COLORS['sf'])
+        fill = COLORS['existing'] if lot.get('existing') else (
+            COLORS['th'] if lot['type'] == 'TH' else COLORS['mh'] if lot['type'] == 'MH' else COLORS['sf'])
         sh.poly(P(lot['polygon']), fill=fill, stroke=COLORS['lot_line'], width=1.8)
         for env in polys(lot['envelope']):
             sh.poly(P(env), stroke=COLORS['envelope'], width=0.9, dash=(5, 4))
         for d in lot['driveways'] + lot['walks']:
             sh.poly(P(d), fill=COLORS['drive'])
-        bcol = COLORS['th_bldg'] if lot['type'] == 'TH' else COLORS['sf_bldg']
+        bcol = COLORS['th_bldg'] if lot['type'] == 'TH' else COLORS['mh_bldg'] if lot['type'] == 'MH' else COLORS['sf_bldg']
         for f in lot['footprints']:
             sh.poly(P(f), fill=bcol, stroke=(40, 36, 30), width=1)
         if lot['type'] == 'TH':
@@ -1228,7 +1547,9 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
     hx, hy = 196, 196
     sh.text(*pt(hx, hy), 'HARVEST LANE', size=13, color=(255, 255, 255), bold=True, rotate=-81)
     run_y = net.y
-    sh.text(*pt(470, run_y - 3), "STREET A  (60' ROW · ST-02)", size=13, color=(255, 255, 255), bold=True)
+    sh.text(*pt(470, run_y - 3),
+            "PARK STREET  (35' paved · no curb or sidewalk)" if net.park else "STREET A  (60' ROW · ST-02)",
+            size=13, color=(255, 255, 255), bold=True)
     sh.text(*pt(EMERALD_CL_X + 2, net.street_b_label_y + 4), 'STREET B', size=11,
             color=(255, 255, 255), bold=True, rotate=-90)
     if net.through:
@@ -1251,9 +1572,13 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
 
     x_north, x_south = first_side_line('north'), first_side_line('south')
     white = (255, 255, 255)
-    for dim_x, y0, y1, label, ink in ((x_north, net.y + HALF_ROW, JASPER_S_ROW_Y, "%.1f'" % nd, COLORS['ink']),
-                                      (x_south, 0, net.y - HALF_ROW, "%.1f'" % sd, COLORS['ink']),
-                                      (x_north, net.y - HALF_ROW, net.y + HALF_ROW, "60' ROW", white)):
+    half = MH_STREET_HALF if net.park else HALF_ROW
+    north_top = (JASPER_S_ROW_Y - MH_BUFFER) if net.park else JASPER_S_ROW_Y
+    south_bot = MH_BUFFER if net.park else 0
+    row_label = "35' paved" if net.park else "60' ROW"
+    for dim_x, y0, y1, label, ink in ((x_north, net.y + half, north_top, "%.1f'" % nd, COLORS['ink']),
+                                      (x_south, south_bot, net.y - half, "%.1f'" % sd, COLORS['ink']),
+                                      (x_north, net.y - half, net.y + half, row_label, white)):
         sh.line([pt(dim_x, y0), pt(dim_x, y1)], ink, 0.9)
         sh.line([pt(dim_x - 4, y0), pt(dim_x + 4, y0)], ink, 0.9)
         sh.line([pt(dim_x - 4, y1), pt(dim_x + 4, y1)], ink, 0.9)
@@ -1281,7 +1606,10 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
             color=(255, 255, 255), bold=True, anchor='left')
     sh.text(36, 70, cfg['summary'] + '  Delta City R-4 · land south of Jasper Drive, west of the commercial line.', size=16,
             color=(220, 236, 224), anchor='left')
-    sh.text(width - 36, 34, '%d units  ·  %d single-family  ·  %d townhome' % (summary['units'], summary['sfUnits'], summary['thUnits']),
+    unit_line = '%d units  ·  %d mobile-home  ·  %d single-family' % (summary['units'], summary.get('mhUnits', 0), summary['sfUnits']) \
+        if summary.get('mhUnits') else \
+        '%d units  ·  %d single-family  ·  %d townhome' % (summary['units'], summary['sfUnits'], summary['thUnits'])
+    sh.text(width - 36, 34, unit_line,
             size=24, color=(255, 255, 255), bold=True, anchor='right')
     sh.text(width - 36, 70, 'Concept only — not for construction · generated %s' % summary['generated'], size=14,
             color=(220, 236, 224), anchor='right')
@@ -1304,13 +1632,19 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
         sh.text(col2 + 20, yy - 6, '%s — %s' % (rec['label'], rec['requirement']), size=13, anchor='left', bold=True)
         sh.text(col2 + 20, yy + 9, '%s   [%s]' % (rec['detail'], rec['citation']), size=11.5, anchor='left', color=COLORS['muted'])
     sh.text(col3, panel_y + 28, 'LEGEND', size=18, bold=True, anchor='left', color=COLORS['accent'])
-    legend = [(COLORS['sf'], 'New single-family lot'), (COLORS['th'], 'New townhome building lot (dashed = unit lots)'),
-              (COLORS['existing'], 'Phase 1 Lots 116-118 (prelim Lots 17-19)'), (COLORS['sf_bldg'], 'Single-family footprint'),
-              (COLORS['th_bldg'], 'Townhome footprint (A-D units)'), (COLORS['drive'], "Driveway: 27' = three 9x18 stalls"),
-              (COLORS['asphalt'], "41' asphalt (ST-02)"), (COLORS['sidewalk'], "5' sidewalk")]
+    if net.park:
+        legend = [(COLORS['mh'], 'Mobile-home space'), (COLORS['mh_bldg'], "16' manufactured home"),
+                  (COLORS['drive'], "18' x 20' parking pad"), (COLORS['existing'], 'Phase 1 Lots 116-118 (outside the park)'),
+                  (COLORS['open'], 'Common area (10% of the park)'), (COLORS['retention'], 'Parcel A retention basin (kept)'),
+                  (COLORS['asphalt'], "35' park pavement (no curb or sidewalk)"), (COLORS['canal'], 'Parcel C canal buffer')]
+    else:
+        legend = [(COLORS['sf'], 'New single-family lot'), (COLORS['th'], 'New townhome building lot (dashed = unit lots)'),
+                  (COLORS['existing'], 'Phase 1 Lots 116-118 (prelim Lots 17-19)'), (COLORS['sf_bldg'], 'Single-family footprint'),
+                  (COLORS['th_bldg'], 'Townhome footprint (A-D units)'), (COLORS['drive'], "Driveway: 27' = three 9x18 stalls"),
+                  (COLORS['asphalt'], "41' asphalt (ST-02)"), (COLORS['sidewalk'], "5' sidewalk")]
     if net.through:
         legend.insert(6, (COLORS['canal'], 'Parcel C canal buffer (retention moved off site)'))
-    else:
+    elif not net.park:
         legend[6:6] = [(COLORS['retention'], 'Parcel A retention basin (kept)'), (COLORS['open'], 'New open space / storm')]
     for i, (col, label) in enumerate(legend):
         yy = panel_y + 58 + i * 26
@@ -1318,7 +1652,10 @@ def render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, sum
         sh.text(col3 + 36, yy, label, size=13, anchor='left')
     yy = panel_y + 58 + len(legend) * 26 + 6
     sh.line([(col3, yy), (col3 + 26, yy)], COLORS['envelope'], 1.2, dash=(5, 4))
-    sh.text(col3 + 36, yy, 'Setback envelope (25 / 10 / 10 / 20 corner)', size=13, anchor='left')
+    sh.text(col3 + 36, yy,
+            "Setback envelope (10' all around; 20' where a long side faces the park edge)" if net.park
+            else 'Setback envelope (25 / 10 / 10 / 20 corner)',
+            size=13, anchor='left')
     notes = summary['notes']
     for i, n in enumerate(notes):
         sh.text(col3, yy + 34 + i * 19, n, size=11.5, anchor='left', color=COLORS['muted'])
@@ -1419,12 +1756,13 @@ def main():
         checks = compliance(base, net, lots, existing, storm)
         sf_units = sum(1 for l in lots + existing if l['type'] == 'SF')
         th_units = sum(l['units'] for l in lots if l['type'] == 'TH')
-        units = sf_units + th_units
+        mh_units = sum(l['units'] for l in lots if l['type'] == 'MH')
+        units = sf_units + th_units + mh_units
         lot_area = sum(l['polygon'].area for l in lots)
         gross = base.parcel.area + PARCEL_A_PLAT_SQFT
         nd, sd = net.tier_depths
         summary = {
-            'units': units, 'sfUnits': sf_units, 'thUnits': th_units, 'generated': today,
+            'units': units, 'sfUnits': sf_units, 'thUnits': th_units, 'mhUnits': mh_units, 'generated': today,
             'grossAcres': round(gross / 43560, 2), 'densityPerGrossAcre': round(units / (gross / 43560), 2),
             'thBuildings': [l['units'] for l in lots if l['type'] == 'TH'],
             'livableSqFt': sum(l['livableSqFt'] for l in lots + existing),
@@ -1436,19 +1774,28 @@ def main():
             ('Gross area (4.80-ac description + Parcel A)', '%.2f ac' % summary['grossAcres']),
             ('Phase 1 Lots 116-118 (single-family, existing plat)', '3 lots'),
             ('New single-family lots', '%d' % (sf_units - 3)),
-            ('New townhome buildings / units', ('%d / %d  (%s)' % (len(th_buildings), th_units, '+'.join(map(str, th_buildings)))) if th_buildings else '—'),
+            ('New mobile-home spaces' if net.park else 'New townhome buildings / units',
+             '%d' % mh_units if net.park else (
+                 '%d / %d  (%s)' % (len(th_buildings), th_units, '+'.join(map(str, th_buildings))) if th_buildings else '—')),
             ('Total dwelling units', '%d  (%.1f per gross ac)' % (units, summary['densityPerGrossAcre'])),
             ('New lot area', '%s SF (%.2f ac)' % (f"{round(lot_area):,}", lot_area / 43560)),
-            ("Street A + B centerline (60' ROW)", "%.0f LF" % q['newStreetCenterlineFt']),
+            ("Park street centerline (35' paved)" if net.park else "Street A + B centerline (60' ROW)", "%.0f LF" % q['newStreetCenterlineFt']),
             ('Harvest Lane south of Jasper (dedicated Ph. 1)', "%.0f LF" % q['harvestLaneCenterlineFt']),
             ("Tier depths north / south of Street A", "%.1f' / %.1f'" % (nd, sd)),
             ('Asphalt / curb & gutter / sidewalk', "%s SF / %s LF / %s SF" % (f"{q['asphaltSqFt']:,}", f"{round(q['curbGutterLf']):,}", f"{q['sidewalkSqFt']:,}")),
-            ('Off-street stalls (3 per unit, driveways)', '%d' % (3 * units)),
+            ('Parking pads (18x20, plus visitor)' if net.park else 'Off-street stalls (3 per unit, driveways)',
+             '%d' % (mh_units + math.ceil(mh_units / 4) + 3 * (units - mh_units))),
         ]
         if net.through:
             summary['siteData'] += [
                 ('Open space: Parcel C (Parcel A becomes lots)', '%s SF' % f"{round(base.parcel_c.area):,}"),
                 ('Storm volume to hold in a later-phase basin (TBD)', '%s CF (%.2f ac-ft)' % (f"{storm['requiredVolumeCf']:,}", storm['requiredVolumeAcFt'])),
+            ]
+        elif net.park:
+            summary['siteData'] += [
+                ('Park area (future phase + Parcel A)', '%.2f ac' % (net.park_land.area / 43560)),
+                ('Common area / Parcel A basin / Parcel C', '%s / %s / %s SF' % (f"{round(net.open_space.area):,}", f"{PARCEL_A_PLAT_SQFT:,}", f"{round(base.parcel_c.area):,}")),
+                ('Storm volume to hold (10-yr, 24-hr)', '%s CF (%.2f ac-ft)' % (f"{storm['requiredVolumeCf']:,}", storm['requiredVolumeAcFt'])),
             ]
         else:
             summary['siteData'] += [
@@ -1471,6 +1818,12 @@ def main():
                 'Retention moves to a later phase (location TBD): amend the',
                 '  Phase 1 plat and reroute the 30" storm drain out of Parcel A.',
             ]
+        if net.park:
+            summary['notes'] += [
+                'M-H park rules (DCC 18.48, Ord. 26-325), not R-4.',
+                'The land is zoned R-4 today, so this needs M-H zoning.',
+                'Parcel A stays the basin and puts the park over 4 acres.',
+            ]
         stem = os.path.join(OUT_DIR, 'concept-%s' % cfg['id'])
         render_sheet(base, net, cfg, lots, existing, surfaces, q, storm, checks, summary, stem)
         streets = {
@@ -1478,7 +1831,8 @@ def main():
             'streetB': {'centerline': [[round(x, 2), round(y, 2)] for x, y in net.cl_b.coords], 'lengthFt': round(net.street_b_len, 1)},
             'rowPolygons': [ring(p) for p in polys(net.row.intersection(net.land.buffer(0.1)))],
             'blockLengthFt': round(net.block_len, 1),
-            'section': "ST-02 60' local road: 2' + 5' walk + 2.5' C&G + 41' asphalt + 2.5' C&G + 5' walk + 2'",
+            'section': "35' paved park street, no curb, gutter or sidewalk (DCC 18.48.030.R; Ord. 26-325)" if net.park
+                       else "ST-02 60' local road: 2' + 5' walk + 2.5' C&G + 41' asphalt + 2.5' C&G + 5' walk + 2'",
         }
         if net.through:
             streets['stub'] = {'lengthFt': round(net.stub_len, 1), 'endX': round(net.stub_end_x, 2),
@@ -1487,6 +1841,7 @@ def main():
         summary['remnantSqFt'] = round(sum(p.area for p in net.remnants))
         out['concepts'].append({
             'id': cfg['id'], 'name': cfg['name'], 'summary': cfg['summary'], 'retention': cfg['retention'],
+            'park': bool(cfg.get('park')),
             'stats': {k: v for k, v in summary.items() if k not in ('siteData', 'notes', 'generated')},
             'streets': streets,
             'openSpace': {'os1': [ring(p) for p in polys(net.open_space)], 'os1SqFt': round(net.open_space.area)},

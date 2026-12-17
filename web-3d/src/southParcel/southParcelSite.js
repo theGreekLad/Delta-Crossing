@@ -19,6 +19,7 @@ export const CONCEPT_OPTIONS = [
   { id: 'D', label: 'D · SF + Parcel A', short: 'D' },
   { id: 'E', label: 'E · Mixed + Parcel A', short: 'E' },
   { id: 'F', label: 'F · Townhome + Parcel A', short: 'F' },
+  { id: 'G', label: 'G · Mobile Home Park', short: 'G' },
 ];
 
 /** Engineering/studies for a stand-alone ~6 ac, ~830 LF subdivision (planning placeholders). */
@@ -101,6 +102,45 @@ const EXTRA_ASSUMPTIONS = [
 
 const SF_LIVABLE_NOTE = 'Catalog design placed inside the R-4 setback envelope (south_parcel_concept.py)';
 const TH_LIVABLE_NOTE = "Two-story 31' × 38' townhome unit, ~1,900 SF livable (south_parcel_concept.py)";
+const MH_LIVABLE_NOTE = "Single-section 16' manufactured home on an M-H park space (south_parcel_concept.py)";
+
+const MH_ASSUMPTIONS = [
+  {
+    id: 'mh_installed_cost_per_sqft',
+    label: 'Manufactured home, installed',
+    value: 140,
+    default: 140,
+    unit: 'USD/sqft',
+    category: 'vertical_construction',
+    description:
+      'Installed cost of a HUD-code single-section home, including delivery, setup and skirting. Foundation and labor percentages are not added on top. Used only for Concept G.',
+    source: {
+      name: 'Census Manufactured Housing Survey, 2025 single-section average',
+      url: 'https://www.census.gov/programs-surveys/mhs/data/annual-data.html',
+      retrieved: '2026-10-20',
+      notes:
+        'Census average factory price for a new single-section home was about $95,000 in 2025. $140/sqft on the 800 SF home used here is $112,000, which covers that home plus delivery and setup.',
+    },
+    overridable: true,
+  },
+  {
+    id: 'mh_sale_price_per_sqft',
+    label: 'Manufactured home sale price',
+    value: 200,
+    default: 200,
+    unit: 'USD/sqft',
+    category: 'revenue',
+    description:
+      'Sale price per square foot for a manufactured home on its park space. Planning rate, below the site-built single-family rate. Used only for Concept G.',
+    source: {
+      name: 'Planning rate below the single-family sale price',
+      url: 'https://www.census.gov/programs-surveys/mhs/data/annual-data.html',
+      retrieved: '2026-10-20',
+      notes: 'No Delta manufactured-home comparable is in the project files. $200/sqft is editable.',
+    },
+    overridable: true,
+  },
+];
 
 /** Main-project defaults, re-pointed at the South Parcel (unit costs stay in sync with the main proforma). */
 export function buildSouthDefaults(mainDefaults) {
@@ -120,7 +160,7 @@ export function buildSouthDefaults(mainDefaults) {
     };
   });
   const known = new Set(assumptions.map((a) => a.id));
-  EXTRA_ASSUMPTIONS.forEach((extra) => {
+  EXTRA_ASSUMPTIONS.concat(MH_ASSUMPTIONS).forEach((extra) => {
     if (!known.has(extra.id)) assumptions.push({ ...extra });
   });
   const { transfers, platAreas, ...rest } = mainDefaults;
@@ -159,6 +199,18 @@ export function buildSiteModel(data, conceptId) {
   };
   data.base.existingLots.forEach(pushSingleFamily);
   concept.lots.forEach((lot) => {
+    if (lot.type === 'MH') {
+      homes.push({
+        lotNumber: lotNumberFor(lot.id),
+        label: lot.id,
+        lotType: 'mobile-home',
+        phase: 1,
+        squareFeet: lot.areaSqFt,
+        dwellingSqFt: lot.livableSqFt,
+        dwellingSource: MH_LIVABLE_NOTE,
+      });
+      return;
+    }
     if (lot.type === 'SF') {
       pushSingleFamily(lot);
       return;
